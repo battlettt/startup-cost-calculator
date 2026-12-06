@@ -2,7 +2,7 @@
 
     python -m startup_costs init [PATH] [--force]
     python -m startup_costs validate INPUT
-    python -m startup_costs report INPUT [--format text|json|html|csv] [--output PATH]
+    python -m startup_costs report INPUT [--format text|json|html|csv|sheets-csv|xlsx] [--output PATH]
 
 Exit codes: 0 success, 1 invalid input or file problem, 2 bad command usage.
 """
@@ -13,7 +13,7 @@ import os
 import sys
 
 from .model import LABEL, ValidationError, check, parse_json_text
-from .reports import RENDERERS, build_report
+from .reports import BINARY_FORMATS, RENDERERS, build_report
 
 EXAMPLE_INPUT = {
     "_comment": [
@@ -125,6 +125,13 @@ def cmd_validate(args, out, err):
 
 
 def cmd_report(args, out, err):
+    if args.format in BINARY_FORMATS and not args.output:
+        print(
+            f"Error: --format {args.format} writes a binary workbook; "
+            "pass --output PATH (for example --out model.xlsx).",
+            file=err,
+        )
+        return 2
     try:
         model, warnings = _read_input(args.input)
     except ValidationError as exc:
@@ -132,13 +139,17 @@ def cmd_report(args, out, err):
         return 1
     for warn in warnings:
         print(f"warning: {warn}", file=err)
-    text = RENDERERS[args.format](build_report(model, warnings))
-    if args.output:
+    rendered = RENDERERS[args.format](build_report(model, warnings))
+    if isinstance(rendered, bytes):
+        with open(args.output, "wb") as fh:
+            fh.write(rendered)
+        print(f"Wrote {args.format} report to {args.output}", file=err)
+    elif args.output:
         with open(args.output, "w", encoding="utf-8", newline="") as fh:
-            fh.write(text)
+            fh.write(rendered)
         print(f"Wrote {args.format} report to {args.output}", file=err)
     else:
-        out.write(text)
+        out.write(rendered)
     return 0
 
 
@@ -161,7 +172,10 @@ def build_parser():
     p = sub.add_parser("report", help="calculate and print or export a report")
     p.add_argument("input")
     p.add_argument("--format", "-f", choices=sorted(RENDERERS), default="text")
-    p.add_argument("--output", "-o", help="write to this file instead of stdout")
+    p.add_argument(
+        "--output", "--out", "-o", dest="output",
+        help="write to this file instead of stdout (required for --format xlsx)",
+    )
     p.set_defaults(func=cmd_report)
     return parser
 

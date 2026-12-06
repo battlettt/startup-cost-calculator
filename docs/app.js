@@ -697,6 +697,768 @@
     return { scenarios: rows, winners: rows.length ? winnersFor(rows, model.currency) : [] };
   }
 
+  // -------------------------------------------------------- xlsx.py
+  var SHEET_FOOTER = "These figures are only as good as the assumptions entered. This is a " +
+    "planning estimate, not financial advice and not market data.";
+
+  function colLetter(index) {
+    var out = "";
+    var n = index;
+    while (n > 0) {
+      var rem = (n - 1) % 26;
+      out = String.fromCharCode(65 + rem) + out;
+      n = Math.floor((n - 1) / 26);
+    }
+    return out;
+  }
+
+  function cleanXmlText(v) {
+    return String(v).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, "");
+  }
+
+  function xe(v) {
+    return cleanXmlText(v)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function numXmlStr(v) {
+    if (Number.isInteger(v) && Math.abs(v) < 1e15) return String(v);
+    return String(v);
+  }
+
+  function currencyNumFmt(currency) {
+    var sym = CURRENCY_SYMBOLS[currency];
+    var quoted = sym ? ('"' + sym + '"') : ('"' + cleanXmlText(currency).replace(/"/g, "") + ' "');
+    return quoted + "#,##0.00;-" + quoted + "#,##0.00;" + quoted + "0.00";
+  }
+
+  function effectiveScenarios(report) {
+    if (report.comparison && report.comparison.scenarios && report.comparison.scenarios.length) {
+      return report.comparison.scenarios;
+    }
+    return [{
+      name: "standard",
+      description: "The plan as entered.",
+      one_time_factor: 1,
+      monthly_factor: 1,
+      overrides: [],
+      revenue_overrides: null,
+      analysis: report.analysis
+    }];
+  }
+
+  function baseRevenueFields(analysis) {
+    var be = analysis.break_even;
+    if (be.status === "no_revenue") return null;
+    return {
+      unit_price: be.unit_price,
+      variable_cost_per_unit: be.variable_cost_per_unit,
+      monthly_units: be.monthly_units,
+      fixed_cost_override: be.fixed_cost_source === "override" ? be.fixed_costs : null
+    };
+  }
+
+  function runwayCached(rw) {
+    if (!rw) return "N/A";
+    if (rw.status === "shortfall") return "Shortfall";
+    if (rw.status === "unlimited") return "Unlimited";
+    return rw.months;
+  }
+
+  function createSharedStrings() {
+    var map = Object.create(null);
+    var values = [];
+    return {
+      add: function (text) {
+        var clean = cleanXmlText(text);
+        if (Object.prototype.hasOwnProperty.call(map, clean)) return map[clean];
+        var idx = values.length;
+        map[clean] = idx;
+        values.push(clean);
+        return idx;
+      },
+      toXml: function () {
+        var parts = [
+          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+          '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="' +
+            values.length + '" uniqueCount="' + values.length + '">'
+        ];
+        values.forEach(function (t) {
+          var esc = cleanXmlText(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+          if (t !== t.trim() || t.indexOf("\n") !== -1) {
+            parts.push('<si><t xml:space="preserve">' + esc + "</t></si>");
+          } else {
+            parts.push("<si><t>" + esc + "</t></si>");
+          }
+        });
+        parts.push("</sst>");
+        return parts.join("");
+      }
+    };
+  }
+
+  function createSheet(ss) {
+    var rows = {};
+    var heights = {};
+    var merges = [];
+    var widths = {};
+    function put(r, c, xml) {
+      if (!rows[r]) rows[r] = {};
+      rows[r][c] = xml;
+    }
+    return {
+      setColWidth: function (c, w) { widths[c] = Math.max(widths[c] || 0, w); },
+      setRowHeight: function (r, h) { heights[r] = h; },
+      merge: function (r1, c1, r2, c2) { merges.push(colLetter(c1) + r1 + ":" + colLetter(c2) + r2); },
+      blank: function (r, c, s) { put(r, c, '<c r="' + colLetter(c) + r + '" s="' + (s || 0) + '"/>'); },
+      text: function (r, c, v, s) {
+        var idx = ss.add(v);
+        put(r, c, '<c r="' + colLetter(c) + r + '" t="s" s="' + (s || 0) + '"><v>' + idx + "</v></c>");
+      },
+      number: function (r, c, v, s) {
+        put(r, c, '<c r="' + colLetter(c) + r + '" s="' + (s || 0) + '"><v>' + numXmlStr(v) + "</v></c>");
+      },
+      formula: function (r, c, expr, cached, sNum, sStr) {
+        var ref = colLetter(c) + r;
+        var clean = expr.charAt(0) === "=" ? expr.slice(1) : expr;
+        var fXml = "<f>" + clean.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;") + "</f>";
+        if (typeof cached === "string") {
+          var st = sStr !== undefined ? sStr : sNum;
+          var vXml = "<v>" + cleanXmlText(cached).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;") + "</v>";
+          put(r, c, '<c r="' + ref + '" t="str" s="' + st + '">' + fXml + vXml + "</c>");
+        } else {
+          put(r, c, '<c r="' + ref + '" s="' + sNum + '">' + fXml + "<v>" + numXmlStr(cached) + "</v></c>");
+        }
+      },
+      fillBanner: function (r, c1, c2, text, s) {
+        this.text(r, c1, text, s);
+        for (var c = c1 + 1; c <= c2; c++) this.blank(r, c, s);
+        if (c2 > c1) this.merge(r, c1, r, c2);
+      },
+      toXml: function (tabSelected) {
+        var rKeys = Object.keys(rows).map(Number).sort(function (a, b) { return a - b; });
+        var maxRow = rKeys.length ? rKeys[rKeys.length - 1] : 1;
+        var maxCol = 1;
+        rKeys.forEach(function (rk) {
+          Object.keys(rows[rk]).forEach(function (ck) { if (Number(ck) > maxCol) maxCol = Number(ck); });
+        });
+        var parts = [
+          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+          '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">',
+          '<dimension ref="A1:' + colLetter(maxCol) + maxRow + '"/>',
+          "<sheetViews><sheetView" + (tabSelected ? ' tabSelected="1"' : "") + ' workbookViewId="0"/></sheetViews>',
+          '<sheetFormatPr defaultRowHeight="20"/>'
+        ];
+        var wKeys = Object.keys(widths).map(Number).sort(function (a, b) { return a - b; });
+        if (wKeys.length) {
+          parts.push("<cols>");
+          wKeys.forEach(function (ck) {
+            parts.push('<col min="' + ck + '" max="' + ck + '" width="' + widths[ck].toFixed(2) + '" customWidth="1"/>');
+          });
+          parts.push("</cols>");
+        }
+        parts.push("<sheetData>");
+        rKeys.forEach(function (rk) {
+          var htAttr = heights[rk] !== undefined ? ' ht="' + heights[rk] + '" customHeight="1"' : "";
+          parts.push('<row r="' + rk + '"' + htAttr + ">");
+          var cKeys = Object.keys(rows[rk]).map(Number).sort(function (a, b) { return a - b; });
+          cKeys.forEach(function (ck) { parts.push(rows[rk][ck]); });
+          parts.push("</row>");
+        });
+        parts.push("</sheetData>");
+        if (merges.length) {
+          parts.push('<mergeCells count="' + merges.length + '">');
+          merges.forEach(function (ref) { parts.push('<mergeCell ref="' + ref + '"/>'); });
+          parts.push("</mergeCells>");
+        }
+        parts.push("</worksheet>");
+        return parts.join("");
+      }
+    };
+  }
+
+  var CRC_TABLE = (function () {
+    var t = new Uint32Array(256);
+    for (var n = 0; n < 256; n++) {
+      var c = n;
+      for (var k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+      t[n] = c >>> 0;
+    }
+    return t;
+  })();
+
+  function crc32(bytes) {
+    var c = 0xFFFFFFFF;
+    for (var i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+    return (c ^ 0xFFFFFFFF) >>> 0;
+  }
+
+  function utf8Bytes(str) {
+    if (typeof TextEncoder !== "undefined") return new TextEncoder().encode(str);
+    var encoded = unescape(encodeURIComponent(str));
+    var out = new Uint8Array(encoded.length);
+    for (var i = 0; i < encoded.length; i++) out[i] = encoded.charCodeAt(i);
+    return out;
+  }
+
+  function makeStoreZip(files) {
+    var locals = [];
+    var centrals = [];
+    var offset = 0;
+    files.forEach(function (f) {
+      var nameBytes = utf8Bytes(f.name);
+      var dataBytes = utf8Bytes(f.content);
+      var crc = crc32(dataBytes);
+      var lh = new Uint8Array(30 + nameBytes.length);
+      var lv = new DataView(lh.buffer);
+      lv.setUint32(0, 0x04034b50, true);
+      lv.setUint16(4, 20, true);
+      lv.setUint16(6, 0x0800, true);
+      lv.setUint16(8, 0, true);
+      lv.setUint16(10, 0, true);
+      lv.setUint16(12, 0x0021, true);
+      lv.setUint32(14, crc, true);
+      lv.setUint32(18, dataBytes.length, true);
+      lv.setUint32(22, dataBytes.length, true);
+      lv.setUint16(26, nameBytes.length, true);
+      lv.setUint16(28, 0, true);
+      lh.set(nameBytes, 30);
+      locals.push(lh, dataBytes);
+
+      var ch = new Uint8Array(46 + nameBytes.length);
+      var cv = new DataView(ch.buffer);
+      cv.setUint32(0, 0x02014b50, true);
+      cv.setUint16(4, 20, true);
+      cv.setUint16(6, 20, true);
+      cv.setUint16(8, 0x0800, true);
+      cv.setUint16(10, 0, true);
+      cv.setUint16(12, 0, true);
+      cv.setUint16(14, 0x0021, true);
+      cv.setUint32(16, crc, true);
+      cv.setUint32(20, dataBytes.length, true);
+      cv.setUint32(24, dataBytes.length, true);
+      cv.setUint16(28, nameBytes.length, true);
+      cv.setUint16(30, 0, true);
+      cv.setUint16(32, 0, true);
+      cv.setUint16(34, 0, true);
+      cv.setUint16(36, 0, true);
+      cv.setUint32(38, 0, true);
+      cv.setUint32(42, offset, true);
+      ch.set(nameBytes, 46);
+      centrals.push(ch);
+
+      offset += lh.length + dataBytes.length;
+    });
+
+    var cdSize = centrals.reduce(function (acc, b) { return acc + b.length; }, 0);
+    var eocd = new Uint8Array(22);
+    var ev = new DataView(eocd.buffer);
+    ev.setUint32(0, 0x06054b50, true);
+    ev.setUint16(4, 0, true);
+    ev.setUint16(6, 0, true);
+    ev.setUint16(8, files.length, true);
+    ev.setUint16(10, files.length, true);
+    ev.setUint32(12, cdSize, true);
+    ev.setUint32(16, offset, true);
+    ev.setUint16(20, 0, true);
+
+    var total = offset + cdSize + 22;
+    var out = new Uint8Array(total);
+    var pos = 0;
+    locals.concat(centrals, [eocd]).forEach(function (chunk) {
+      out.set(chunk, pos);
+      pos += chunk.length;
+    });
+    return out;
+  }
+
+  function buildStylesXml(currency) {
+    var currFmt = xe(currencyNumFmt(currency));
+    return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+      '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+      '<numFmts count="6">' +
+      '<numFmt numFmtId="164" formatCode="' + currFmt + '"/>' +
+      '<numFmt numFmtId="165" formatCode="#,##0"/>' +
+      '<numFmt numFmtId="166" formatCode="#,##0.00"/>' +
+      '<numFmt numFmtId="167" formatCode="0.00"/>' +
+      '<numFmt numFmtId="168" formatCode="0.0%"/>' +
+      '<numFmt numFmtId="169" formatCode="0.00&quot;x&quot;"/>' +
+      "</numFmts>" +
+      '<fonts count="8">' +
+      '<font><sz val="11"/><color rgb="FF1F2328"/><name val="Calibri"/></font>' +
+      '<font><b/><sz val="14"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>' +
+      '<font><b/><sz val="10"/><color rgb="FF8A4B00"/><name val="Calibri"/></font>' +
+      '<font><i/><sz val="10"/><color rgb="FF57606A"/><name val="Calibri"/></font>' +
+      '<font><b/><sz val="11"/><color rgb="FF1F3864"/><name val="Calibri"/></font>' +
+      '<font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>' +
+      '<font><sz val="11"/><color rgb="FF0B5CAD"/><name val="Calibri"/></font>' +
+      '<font><b/><sz val="11"/><color rgb="FF1F2328"/><name val="Calibri"/></font>' +
+      "</fonts>" +
+      '<fills count="8">' +
+      '<fill><patternFill patternType="none"/></fill>' +
+      '<fill><patternFill patternType="gray125"/></fill>' +
+      '<fill><patternFill patternType="solid"><fgColor rgb="FF1F3864"/><bgColor indexed="64"/></patternFill></fill>' +
+      '<fill><patternFill patternType="solid"><fgColor rgb="FFFFF8E1"/><bgColor indexed="64"/></patternFill></fill>' +
+      '<fill><patternFill patternType="solid"><fgColor rgb="FFD9E2F3"/><bgColor indexed="64"/></patternFill></fill>' +
+      '<fill><patternFill patternType="solid"><fgColor rgb="FF2F5597"/><bgColor indexed="64"/></patternFill></fill>' +
+      '<fill><patternFill patternType="solid"><fgColor rgb="FFEEF4FB"/><bgColor indexed="64"/></patternFill></fill>' +
+      '<fill><patternFill patternType="solid"><fgColor rgb="FFF2F4F8"/><bgColor indexed="64"/></patternFill></fill>' +
+      "</fills>" +
+      '<borders count="3">' +
+      "<border><left/><right/><top/><bottom/><diagonal/></border>" +
+      '<border><left style="thin"><color rgb="FFD0D7DE"/></left><right style="thin"><color rgb="FFD0D7DE"/></right>' +
+      '<top style="thin"><color rgb="FFD0D7DE"/></top><bottom style="thin"><color rgb="FFD0D7DE"/></bottom><diagonal/></border>' +
+      '<border><left style="thin"><color rgb="FFD0D7DE"/></left><right style="thin"><color rgb="FFD0D7DE"/></right>' +
+      '<top style="thin"><color rgb="FF1F3864"/></top><bottom style="double"><color rgb="FF1F3864"/></bottom><diagonal/></border>' +
+      "</borders>" +
+      '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+      '<cellXfs count="27">' +
+      '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>' +
+      '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>' +
+      '<xf numFmtId="0" fontId="2" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>' +
+      '<xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>' +
+      '<xf numFmtId="0" fontId="4" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>' +
+      '<xf numFmtId="0" fontId="5" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>' +
+      '<xf numFmtId="0" fontId="5" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+      '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>' +
+      '<xf numFmtId="0" fontId="3" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>' +
+      '<xf numFmtId="0" fontId="6" fillId="6" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+      '<xf numFmtId="164" fontId="6" fillId="6" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+      '<xf numFmtId="168" fontId="6" fillId="6" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+      '<xf numFmtId="165" fontId="6" fillId="6" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+      '<xf numFmtId="169" fontId="6" fillId="6" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+      '<xf numFmtId="164" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+      '<xf numFmtId="164" fontId="7" fillId="7" borderId="2" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+      '<xf numFmtId="0" fontId="7" fillId="7" borderId="2" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>' +
+      '<xf numFmtId="168" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+      '<xf numFmtId="165" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+      '<xf numFmtId="165" fontId="4" fillId="7" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+      '<xf numFmtId="167" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+      '<xf numFmtId="167" fontId="4" fillId="7" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+      '<xf numFmtId="0" fontId="3" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+      '<xf numFmtId="0" fontId="2" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+      '<xf numFmtId="164" fontId="4" fillId="7" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>' +
+      '<xf numFmtId="0" fontId="3" fillId="7" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>' +
+      '<xf numFmtId="0" fontId="4" fillId="7" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>' +
+      "</cellXfs>" +
+      '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>' +
+      "</styleSheet>";
+  }
+
+  function buildXlsx(report) {
+    var scenarios = effectiveScenarios(report);
+    var a = report.analysis;
+    var ss = createSharedStrings();
+    var nSc = scenarios.length;
+    var lastInpCol = 3 + nSc;
+
+    // Sheet 2: Inputs
+    var inp = createSheet(ss);
+    inp.setColWidth(1, 34); inp.setColWidth(2, 24); inp.setColWidth(3, 16);
+    for (var i = 0; i < nSc; i++) inp.setColWidth(4 + i, 16);
+    inp.setRowHeight(1, 28);
+    inp.fillBanner(1, 1, lastInpCol, a.name + " - Editable Inputs", 1);
+    inp.setRowHeight(2, 24);
+    inp.fillBanner(2, 1, lastInpCol, report.label || "Assumptions only: edit blue cells to update the Summary sheet live.", report.label ? 2 : 3);
+
+    inp.fillBanner(4, 1, lastInpCol, "GLOBAL ASSUMPTIONS (Edit blue cells)", 4);
+    inp.text(5, 1, "Currency", 7); inp.text(5, 2, "Display code", 8); inp.text(5, 3, a.currency, 9);
+    inp.text(6, 1, "Starting Cash", 7); inp.text(6, 2, "Available before opening", 8); inp.number(6, 3, a.starting_cash, 10);
+    inp.text(7, 1, "Contingency Buffer (%)", 7); inp.text(7, 2, "Added to one-time subtotal", 8); inp.number(7, 3, a.one_time.contingency_pct / 100, 11);
+
+    inp.fillBanner(9, 1, lastInpCol, "SCENARIO ASSUMPTIONS", 4);
+    inp.text(10, 1, "Assumption", 5); inp.text(10, 2, "Notes", 5); inp.text(10, 3, "Base Plan", 6);
+    scenarios.forEach(function (sc, idx) { inp.text(10, 4 + idx, sc.name, 6); });
+
+    inp.text(11, 1, "One-Time Cost Factor", 7); inp.text(11, 2, "Multiplies base one-time items", 8); inp.number(11, 3, 1, 13);
+    inp.text(12, 1, "Monthly Cost Factor", 7); inp.text(12, 2, "Multiplies base monthly items", 8); inp.number(12, 3, 1, 13);
+    scenarios.forEach(function (sc, idx) {
+      inp.number(11, 4 + idx, sc.one_time_factor, 13);
+      inp.number(12, 4 + idx, sc.monthly_factor, 13);
+    });
+
+    var baseRev = baseRevenueFields(a);
+    [
+      [13, "Price per Unit", "Selling price per sale", "unit_price", 10, 14],
+      [14, "Variable Cost per Unit", "Direct cost per sale", "variable_cost_per_unit", 10, 14],
+      [15, "Expected Monthly Sales (Units)", "Assumed monthly volume", "monthly_units", 12, 18],
+      [16, "Fixed-Cost Override (Optional)", "Replaces monthly burn in break-even", "fixed_cost_override", 10, 14]
+    ].forEach(function (spec) {
+      var r = spec[0], label = spec[1], note = spec[2], key = spec[3], stIn = spec[4], stF = spec[5];
+      inp.text(r, 1, label, 7); inp.text(r, 2, note, 8);
+      var baseVal = baseRev ? baseRev[key] : null;
+      if (baseVal !== null && baseVal !== undefined) inp.number(r, 3, baseVal, stIn);
+      else inp.blank(r, 3, stIn);
+      scenarios.forEach(function (sc, idx) {
+        var c = 4 + idx;
+        var scOv = sc.revenue_overrides || {};
+        var scRev = baseRevenueFields(sc.analysis);
+        var scVal = scRev ? scRev[key] : null;
+        if (Object.prototype.hasOwnProperty.call(scOv, key) && scOv[key] !== null && scOv[key] !== undefined) {
+          inp.number(r, c, scVal, stIn);
+        } else {
+          inp.formula(r, c, 'IF($C' + r + '="","",$C' + r + ")", scVal !== null && scVal !== undefined ? scVal : "", stF, 22);
+        }
+      });
+    });
+
+    function hasOverride(sc, kind, name) {
+      return sc.overrides.some(function (o) { return o.kind === kind && o.item === name; });
+    }
+
+    inp.fillBanner(18, 1, lastInpCol, "ONE-TIME OPENING COSTS (Paid once before or at opening)", 4);
+    inp.text(19, 1, "Item", 5); inp.text(19, 2, "Category", 5); inp.text(19, 3, "Base Amount", 6);
+    scenarios.forEach(function (sc, idx) { inp.text(19, 4 + idx, sc.name, 6); });
+    var otItems = a.one_time.items;
+    var otStart = 20;
+    var otEnd = otItems.length ? (otStart + otItems.length - 1) : otStart;
+    if (otItems.length) {
+      otItems.forEach(function (item, idx) {
+        var r = otStart + idx;
+        inp.text(r, 1, item.name, 7); inp.text(r, 2, item.category, 8); inp.number(r, 3, item.amount, 10);
+        scenarios.forEach(function (sc, si) {
+          var c = 4 + si, col = colLetter(c);
+          var amt = sc.analysis.one_time.items[idx].amount;
+          if (hasOverride(sc, "one_time", item.name)) inp.number(r, c, amt, 10);
+          else inp.formula(r, c, "ROUND($C" + r + "*" + col + "$11,2)", amt, 14);
+        });
+      });
+    } else {
+      inp.text(otStart, 1, "(none entered)", 8); inp.text(otStart, 2, "", 8); inp.number(otStart, 3, 0, 10);
+      scenarios.forEach(function (sc, si) {
+        var c = 4 + si, col = colLetter(c);
+        inp.formula(otStart, c, "ROUND($C" + otStart + "*" + col + "$11,2)", 0, 14);
+      });
+    }
+    var otTotalRow = otEnd + 1;
+    inp.text(otTotalRow, 1, "One-Time Subtotal", 16); inp.blank(otTotalRow, 2, 16);
+    inp.formula(otTotalRow, 3, "ROUND(SUM(C" + otStart + ":C" + otEnd + "),2)", a.one_time.subtotal, 15);
+    scenarios.forEach(function (sc, si) {
+      var c = 4 + si, col = colLetter(c);
+      inp.formula(otTotalRow, c, "ROUND(SUM(" + col + otStart + ":" + col + otEnd + "),2)", sc.analysis.one_time.subtotal, 15);
+    });
+
+    var moSec = otTotalRow + 2, moHead = moSec + 1, moStart = moHead + 1;
+    inp.fillBanner(moSec, 1, lastInpCol, "MONTHLY RECURRING COSTS (Paid every month, sales or not)", 4);
+    inp.text(moHead, 1, "Item", 5); inp.text(moHead, 2, "Category", 5); inp.text(moHead, 3, "Base Amount", 6);
+    scenarios.forEach(function (sc, idx) { inp.text(moHead, 4 + idx, sc.name, 6); });
+    var moItems = a.monthly.items;
+    var moEnd = moItems.length ? (moStart + moItems.length - 1) : moStart;
+    if (moItems.length) {
+      moItems.forEach(function (item, idx) {
+        var r = moStart + idx;
+        inp.text(r, 1, item.name, 7); inp.text(r, 2, item.category, 8); inp.number(r, 3, item.amount, 10);
+        scenarios.forEach(function (sc, si) {
+          var c = 4 + si, col = colLetter(c);
+          var amt = sc.analysis.monthly.items[idx].amount;
+          if (hasOverride(sc, "monthly", item.name)) inp.number(r, c, amt, 10);
+          else inp.formula(r, c, "ROUND($C" + r + "*" + col + "$12,2)", amt, 14);
+        });
+      });
+    } else {
+      inp.text(moStart, 1, "(none entered)", 8); inp.text(moStart, 2, "", 8); inp.number(moStart, 3, 0, 10);
+      scenarios.forEach(function (sc, si) {
+        var c = 4 + si, col = colLetter(c);
+        inp.formula(moStart, c, "ROUND($C" + moStart + "*" + col + "$12,2)", 0, 14);
+      });
+    }
+    var moTotalRow = moEnd + 1;
+    inp.text(moTotalRow, 1, "Monthly Fixed Burn", 16); inp.blank(moTotalRow, 2, 16);
+    inp.formula(moTotalRow, 3, "ROUND(SUM(C" + moStart + ":C" + moEnd + "),2)", a.monthly.total, 15);
+    scenarios.forEach(function (sc, si) {
+      var c = 4 + si, col = colLetter(c);
+      inp.formula(moTotalRow, c, "ROUND(SUM(" + col + moStart + ":" + col + moEnd + "),2)", sc.analysis.monthly.total, 15);
+    });
+    var inputsXml = inp.toXml(false);
+
+    // Sheet 1: Summary
+    var sum = createSheet(ss);
+    var notesCol = 2 + nSc;
+    sum.setColWidth(1, 36);
+    for (var sIdx = 0; sIdx < nSc; sIdx++) sum.setColWidth(2 + sIdx, 18);
+    sum.setColWidth(notesCol, 42);
+    sum.setRowHeight(1, 28);
+    sum.fillBanner(1, 1, notesCol, a.name + " - Startup Cost Summary", 1);
+    sum.setRowHeight(2, 24);
+    sum.fillBanner(2, 1, notesCol, report.label || "Planning estimate only - assumptions entered by user.", report.label ? 2 : 3);
+    sum.fillBanner(3, 1, notesCol, "Every metric below recalculates live from the Inputs tab (edit blue cells on Inputs).", 3);
+
+    sum.text(5, 1, "Metric", 5);
+    scenarios.forEach(function (sc, idx) { sum.text(5, 2 + idx, sc.name, 6); });
+    sum.text(5, notesCol, "How it is calculated", 5);
+
+    sum.setRowHeight(6, 28);
+    sum.text(6, 1, "Scenario Description", 25);
+    scenarios.forEach(function (sc, idx) { sum.text(6, 2 + idx, sc.description || "", 25); });
+    sum.text(6, notesCol, "Scenario assumptions defined on Inputs", 25);
+
+    sum.fillBanner(7, 1, notesCol, "OPENING COSTS & CASH", 4);
+    sum.text(8, 1, "Opening Cost (One-Time Subtotal)", 7); sum.text(8, notesCol, "Sum of one-time opening items on Inputs", 8);
+    sum.text(9, 1, "Contingency Buffer", 7); sum.text(9, notesCol, "Opening Cost x Contingency %", 8);
+    sum.text(10, 1, "Total Opening Cost", 16); sum.text(10, notesCol, "Opening Cost + Contingency Buffer", 8);
+    sum.text(11, 1, "Starting Cash", 7); sum.text(11, notesCol, "Cash available before opening (Inputs)", 8);
+    sum.text(12, 1, "Cash After Opening", 7); sum.text(12, notesCol, "Starting Cash - Total Opening Cost", 8);
+    sum.text(13, 1, "Opening Shortfall", 7); sum.text(13, notesCol, "Extra cash needed just to open (if any)", 8);
+
+    sum.fillBanner(14, 1, notesCol, "MONTHLY BURN & RUNWAY", 4);
+    sum.text(15, 1, "Monthly Fixed Burn", 26); sum.text(15, notesCol, "Sum of monthly recurring items on Inputs", 8);
+    sum.text(16, 1, "Cash Runway (Months, No Sales)", 26); sum.text(16, notesCol, "Cash After Opening / Monthly Fixed Burn", 8);
+
+    sum.fillBanner(17, 1, notesCol, "UNIT ECONOMICS, BREAK-EVEN & PAYBACK", 4);
+    sum.text(18, 1, "Price per Unit", 7); sum.text(18, notesCol, "Selling price from Inputs", 8);
+    sum.text(19, 1, "Variable Cost per Unit", 7); sum.text(19, notesCol, "Direct variable cost per unit from Inputs", 8);
+    sum.text(20, 1, "Gross Margin per Unit", 26); sum.text(20, notesCol, "Price per Unit - Variable Cost per Unit", 8);
+    sum.text(21, 1, "Gross Margin (%)", 7); sum.text(21, notesCol, "Gross Margin per Unit / Price per Unit", 8);
+    sum.text(22, 1, "Break-Even Fixed Cost Basis", 7); sum.text(22, notesCol, "Fixed-Cost Override if set, else Monthly Burn", 8);
+    sum.text(23, 1, "Break-Even Units / Month", 26); sum.text(23, notesCol, "Fixed Cost Basis / Gross Margin (rounded up)", 8);
+    sum.text(24, 1, "Break-Even Monthly Revenue", 7); sum.text(24, notesCol, "(Fixed Cost Basis / Gross Margin) x Price", 8);
+    sum.text(25, 1, "Expected Monthly Sales (Units)", 7); sum.text(25, notesCol, "Assumed monthly sales volume from Inputs", 8);
+    sum.text(26, 1, "Monthly Net Profit (at Expected Sales)", 7); sum.text(26, notesCol, "(Expected Units x Gross Margin) - Fixed Basis", 8);
+    sum.text(27, 1, "Payback Months", 26); sum.text(27, notesCol, "Total Opening Cost / Monthly Net Profit", 8);
+    sum.text(28, 1, "Cash Runway With Expected Sales (Months)", 7); sum.text(28, notesCol, "Cash After Opening / Net Monthly Burn", 8);
+
+    scenarios.forEach(function (sc, idx) {
+      var c = 2 + idx, col = colLetter(c), inpCol = colLetter(4 + idx);
+      var sa = sc.analysis, ot = sa.one_time, mo = sa.monthly, rw = sa.runway, be = sa.break_even, rr = sa.runway_with_revenue;
+
+      sum.formula(8, c, "ROUND(SUM(Inputs!" + inpCol + otStart + ":" + inpCol + otEnd + "),2)", ot.subtotal, 14);
+      sum.formula(9, c, "ROUND(" + col + "8*Inputs!$C$7,2)", ot.contingency_amount, 14);
+      sum.formula(10, c, "ROUND(SUM(" + col + "8:" + col + "9),2)", ot.total, 15);
+      sum.formula(11, c, "Inputs!$C$6", sa.starting_cash, 14);
+      sum.formula(12, c, "ROUND(" + col + "11-" + col + "10,2)", rw.cash_after_one_time, 14);
+      sum.formula(13, c, "IF(" + col + "12<0,ROUND(-" + col + "12,2),0)", rw.shortfall, 14);
+      sum.formula(15, c, "ROUND(SUM(Inputs!" + inpCol + moStart + ":" + inpCol + moEnd + "),2)", mo.total, 24);
+      sum.formula(16, c,
+        "IF(" + col + '12<0,"Shortfall",IF(' + col + '15<=0,"Unlimited",IFERROR(ROUND(' + col + "12/" + col + '15,2),"Unlimited")))',
+        runwayCached(rw), 21, 23);
+
+      sum.formula(18, c, "IF(Inputs!" + inpCol + '13="","N/A",Inputs!' + inpCol + "13)", be.unit_price !== null ? be.unit_price : "N/A", 14, 22);
+      sum.formula(19, c, "IF(Inputs!" + inpCol + '14="","N/A",Inputs!' + inpCol + "14)", be.variable_cost_per_unit !== null ? be.variable_cost_per_unit : "N/A", 14, 22);
+      sum.formula(20, c, "IF(OR(NOT(ISNUMBER(" + col + "18)),NOT(ISNUMBER(" + col + '19))),"N/A",ROUND(' + col + "18-" + col + "19,2))",
+        be.contribution_margin !== null ? be.contribution_margin : "N/A", 24, 23);
+      var mPct = be.margin_pct !== null ? Math.round(be.margin_pct * 100) / 10000 : "N/A";
+      sum.formula(21, c, "IF(OR(NOT(ISNUMBER(" + col + "20)),NOT(ISNUMBER(" + col + '18))),"N/A",IF(' + col + '18<=0,"N/A",IFERROR(ROUND(' + col + "20/" + col + '18,4),"N/A")))',
+        mPct, 17, 22);
+      sum.formula(22, c, "IF(NOT(ISNUMBER(" + col + '20)),"N/A",IF(Inputs!' + inpCol + '16="",' + col + "15,ROUND(Inputs!" + inpCol + "16,2)))",
+        be.fixed_costs !== null ? be.fixed_costs : "N/A", 14, 22);
+
+      var beUnits = be.status === "ok" ? be.units_whole : (be.status === "undefined" ? "Undefined" : "N/A");
+      var beRev = be.status === "ok" ? be.revenue : (be.status === "undefined" ? "Undefined" : "N/A");
+      sum.formula(23, c, "IF(NOT(ISNUMBER(" + col + '20)),"N/A",IF(' + col + '20<=0,"Undefined",IFERROR(ROUNDUP(ROUND(' + col + "22/" + col + '20,6),0),"Undefined")))',
+        beUnits, 19, 23);
+      sum.formula(24, c, "IF(NOT(ISNUMBER(" + col + '20)),"N/A",IF(' + col + '20<=0,"Undefined",IFERROR(ROUND((' + col + "22/" + col + "20)*" + col + '18,2),"Undefined")))',
+        beRev, 14, 22);
+      sum.formula(25, c, "IF(OR(NOT(ISNUMBER(" + col + "20)),Inputs!" + inpCol + '15=""),"N/A",Inputs!' + inpCol + "15)",
+        be.monthly_units !== null ? be.monthly_units : "N/A", 18, 22);
+      sum.formula(26, c, "IF(OR(NOT(ISNUMBER(" + col + "20)),NOT(ISNUMBER(" + col + '25))),"N/A",ROUND(ROUND(' + col + "25*" + col + "20,2)-" + col + "22,2))",
+        be.monthly_profit !== null ? be.monthly_profit : "N/A", 14, 22);
+
+      var pb = be.months_status === "ok" ? be.months_to_break_even : (be.months_status === "never" ? "Never" : "N/A");
+      sum.formula(27, c, "IF(NOT(ISNUMBER(" + col + '26)),"N/A",IF(' + col + '26<=0,"Never",IFERROR(ROUND(' + col + "10/" + col + '26,2),"Never")))',
+        pb, 21, 23);
+      sum.formula(28, c,
+        "IF(OR(NOT(ISNUMBER(" + col + "20)),NOT(ISNUMBER(" + col + '25))),"N/A",IF(' + col + '12<0,"Shortfall",IF(ROUND(' +
+        col + "15-ROUND(" + col + "25*" + col + '20,2),2)<=0,"Unlimited",IFERROR(ROUND(' + col + "12/ROUND(" + col + "15-ROUND(" +
+        col + "25*" + col + '20,2),2),2),"Unlimited"))))',
+        runwayCached(rr), 20, 22);
+    });
+
+    var firstSc = colLetter(2), lastSc = colLetter(1 + nSc);
+    sum.fillBanner(30, 1, notesCol, "SCENARIO HIGHLIGHTS", 4);
+    var minOt = Math.min.apply(null, scenarios.map(function (s) { return s.analysis.one_time.total; }));
+    var minBurn = Math.min.apply(null, scenarios.map(function (s) { return s.analysis.monthly.total; }));
+    var winnersMap = {};
+    ((report.comparison && report.comparison.winners) || []).forEach(function (w) { winnersMap[w.metric] = w.statement; });
+    sum.text(31, 1, "Lowest Total Opening Cost", 7);
+    sum.formula(31, 2, "MIN(" + firstSc + "10:" + lastSc + "10)", minOt, 24);
+    for (var cc = 3; cc < notesCol; cc++) sum.blank(31, cc, 7);
+    sum.text(31, notesCol, winnersMap.one_time_total || "", 8);
+    sum.text(32, 1, "Lowest Monthly Fixed Burn", 7);
+    sum.formula(32, 2, "MIN(" + firstSc + "15:" + lastSc + "15)", minBurn, 24);
+    for (var cc2 = 3; cc2 < notesCol; cc2++) sum.blank(32, cc2, 7);
+    sum.text(32, notesCol, winnersMap.monthly_burn || "", 8);
+
+    var curRow = 33;
+    [["runway", "Longest Cash Runway"], ["break_even_units", "Fewest Break-Even Units / Month"]].forEach(function (pair) {
+      if (winnersMap[pair[0]]) {
+        sum.text(curRow, 1, pair[1], 7);
+        sum.fillBanner(curRow, 2, notesCol, winnersMap[pair[0]], 8);
+        curRow++;
+      }
+    });
+    sum.fillBanner(curRow + 1, 1, notesCol, SHEET_FOOTER, 3);
+    var summaryXml = sum.toXml(true);
+
+    return makeStoreZip([
+      {
+        name: "[Content_Types].xml",
+        content: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+          '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+          '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+          '<Default Extension="xml" ContentType="application/xml"/>' +
+          '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+          '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
+          '<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' +
+          '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
+          '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>' +
+          "</Types>"
+      },
+      {
+        name: "_rels/.rels",
+        content: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+          '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+          '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+          "</Relationships>"
+      },
+      {
+        name: "xl/workbook.xml",
+        content: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+          '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ' +
+          'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+          '<sheets><sheet name="Summary" sheetId="1" r:id="rId1"/>' +
+          '<sheet name="Inputs" sheetId="2" r:id="rId2"/></sheets>' +
+          '<calcPr calcId="191029" fullCalcOnLoad="1"/></workbook>'
+      },
+      {
+        name: "xl/_rels/workbook.xml.rels",
+        content: '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+          '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+          '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
+          '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>' +
+          '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>' +
+          '<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>' +
+          "</Relationships>"
+      },
+      { name: "xl/styles.xml", content: buildStylesXml(a.currency) },
+      { name: "xl/sharedStrings.xml", content: ss.toXml() },
+      { name: "xl/worksheets/sheet1.xml", content: summaryXml },
+      { name: "xl/worksheets/sheet2.xml", content: inputsXml }
+    ]);
+  }
+
+  function safeCsvText(v) {
+    var s = String(v);
+    return (s && "=+-@".indexOf(s.charAt(0)) !== -1) ? "'" + s : s;
+  }
+
+  function csvCell(v) {
+    var s = v === null || v === undefined ? "" : String(v);
+    return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }
+
+  function renderSheetsCsv(report) {
+    var scenarios = effectiveScenarios(report);
+    var a = report.analysis;
+    var baseRev = baseRevenueFields(a);
+    var nSc = scenarios.length;
+    var allCols = [];
+    for (var i = 0; i <= nSc; i++) allCols.push(colLetter(3 + i));
+
+    var otItems = a.one_time.items;
+    var otStart = 41, otEnd = otStart + Math.max(1, otItems.length) - 1, otTotal = otEnd + 1;
+    var moItems = a.monthly.items;
+    var moStart = otTotal + 4, moEnd = moStart + Math.max(1, moItems.length) - 1;
+
+    var rows = [];
+    function add(arr) { rows.push(arr); }
+    function hasOv(sc, kind, name) { return sc.overrides.some(function (o) { return o.kind === kind && o.item === name; }); }
+    function kpi(label, note, fn) { add([label, note].concat(allCols.map(fn))); }
+
+    add([safeCsvText("Startup Cost Calculator - " + a.name)]);
+    add([safeCsvText(report.label || "Assumptions only: edit inputs below to recalculate live.")]);
+    add([]);
+    add(["Currency", "Display code", safeCsvText(a.currency)]);
+    add(["Starting Cash", "Available before opening", a.starting_cash]);
+    add(["Contingency Buffer (%)", "Decimal (e.g. 0.1 = 10%)", a.one_time.contingency_pct / 100]);
+    add([]);
+    add(["SCENARIO COMPARISON (LIVE FORMULAS)"]);
+    add(["Metric", "Notes", "Base Plan"].concat(scenarios.map(function (s) { return safeCsvText(s.name); })));
+
+    kpi("Opening Cost (One-Time Subtotal)", "Sum of one-time costs", function (c) { return "=ROUND(SUM(" + c + otStart + ":" + c + otEnd + "),2)"; });
+    kpi("Contingency Buffer", "Opening Cost x Contingency %", function (c) { return "=ROUND(" + c + "10*$C$6,2)"; });
+    kpi("Total Opening Cost", "Opening Cost + Contingency", function (c) { return "=ROUND(SUM(" + c + "10:" + c + "11),2)"; });
+    kpi("Starting Cash", "Cash before opening", function () { return "=$C$5"; });
+    kpi("Cash After Opening", "Starting Cash - Total Opening Cost", function (c) { return "=ROUND(" + c + "13-" + c + "12,2)"; });
+    kpi("Opening Shortfall", "Extra cash needed to open", function (c) { return "=IF(" + c + "14<0,ROUND(-" + c + "14,2),0)"; });
+    kpi("Monthly Fixed Burn", "Sum of monthly recurring costs", function (c) { return "=ROUND(SUM(" + c + moStart + ":" + c + moEnd + "),2)"; });
+    kpi("Cash Runway (Months, No Sales)", "Cash After Opening / Monthly Burn", function (c) {
+      return "=IF(" + c + '14<0,"Shortfall",IF(' + c + '16<=0,"Unlimited",IFERROR(ROUND(' + c + "14/" + c + '16,2),"Unlimited")))';
+    });
+    kpi("Price per Unit", "Selling price", function (c) { return "=IF(" + c + '34="","N/A",' + c + "34)"; });
+    kpi("Variable Cost per Unit", "Direct cost per sale", function (c) { return "=IF(" + c + '35="","N/A",' + c + "35)"; });
+    kpi("Gross Margin per Unit", "Price - Variable Cost", function (c) { return "=IF(OR(NOT(ISNUMBER(" + c + "18)),NOT(ISNUMBER(" + c + '19))),"N/A",ROUND(' + c + "18-" + c + "19,2))"; });
+    kpi("Gross Margin (%)", "Gross Margin / Price", function (c) { return "=IF(OR(NOT(ISNUMBER(" + c + "20)),NOT(ISNUMBER(" + c + '18))),"N/A",IF(' + c + '18<=0,"N/A",IFERROR(ROUND(' + c + "20/" + c + '18,4),"N/A")))'; });
+    kpi("Break-Even Fixed Cost Basis", "Override if set, else Monthly Burn", function (c) { return "=IF(NOT(ISNUMBER(" + c + '20)),"N/A",IF(' + c + '37="",' + c + "16,ROUND(" + c + "37,2)))"; });
+    kpi("Break-Even Units / Month", "Rounded up to whole units", function (c) { return "=IF(NOT(ISNUMBER(" + c + '20)),"N/A",IF(' + c + '20<=0,"Undefined",IFERROR(ROUNDUP(ROUND(' + c + "22/" + c + '20,6),0),"Undefined")))'; });
+    kpi("Break-Even Monthly Revenue", "Sales needed to cover fixed costs", function (c) { return "=IF(NOT(ISNUMBER(" + c + '20)),"N/A",IF(' + c + '20<=0,"Undefined",IFERROR(ROUND((' + c + "22/" + c + "20)*" + c + '18,2),"Undefined")))'; });
+    kpi("Expected Monthly Sales (Units)", "Assumed monthly sales", function (c) { return "=IF(OR(NOT(ISNUMBER(" + c + "20))," + c + '36=""),"N/A",' + c + "36)"; });
+    kpi("Monthly Net Profit (at Expected Sales)", "Monthly contribution minus fixed basis", function (c) { return "=IF(OR(NOT(ISNUMBER(" + c + "20)),NOT(ISNUMBER(" + c + '25))),"N/A",ROUND(ROUND(' + c + "25*" + c + "20,2)-" + c + "22,2))"; });
+    kpi("Payback Months", "Months to earn back Total Opening Cost", function (c) { return "=IF(NOT(ISNUMBER(" + c + '26)),"N/A",IF(' + c + '26<=0,"Never",IFERROR(ROUND(' + c + "12/" + c + '26,2),"Never")))'; });
+    kpi("Cash Runway With Expected Sales (Months)", "Cash After Opening / Net Monthly Burn", function (c) {
+      return "=IF(OR(NOT(ISNUMBER(" + c + "20)),NOT(ISNUMBER(" + c + '25))),"N/A",IF(' + c + '14<0,"Shortfall",IF(ROUND(' +
+        c + "16-ROUND(" + c + "25*" + c + '20,2),2)<=0,"Unlimited",IFERROR(ROUND(' + c + "14/ROUND(" + c + "16-ROUND(" +
+        c + "25*" + c + '20,2),2),2),"Unlimited"))))';
+    });
+
+    add([]);
+    add(["SCENARIO ASSUMPTIONS (EDITABLE)"]);
+    add(["Assumption", "Notes", "Base Plan"].concat(scenarios.map(function (s) { return safeCsvText(s.name); })));
+    add(["One-Time Cost Factor", "Multiplies base one-time items", 1].concat(scenarios.map(function (s) { return s.one_time_factor; })));
+    add(["Monthly Cost Factor", "Multiplies base monthly items", 1].concat(scenarios.map(function (s) { return s.monthly_factor; })));
+
+    [
+      [34, "Price per Unit", "Selling price per sale", "unit_price"],
+      [35, "Variable Cost per Unit", "Direct cost per sale", "variable_cost_per_unit"],
+      [36, "Expected Monthly Sales (Units)", "Assumed monthly volume", "monthly_units"],
+      [37, "Fixed-Cost Override (Optional)", "Replaces monthly burn in break-even", "fixed_cost_override"]
+    ].forEach(function (spec) {
+      var r = spec[0], key = spec[3];
+      var baseVal = (baseRev && baseRev[key] !== null && baseRev[key] !== undefined) ? baseRev[key] : "";
+      var scVals = scenarios.map(function (s) {
+        var ov = s.revenue_overrides || {};
+        var sr = baseRevenueFields(s.analysis);
+        if (Object.prototype.hasOwnProperty.call(ov, key) && ov[key] !== null && ov[key] !== undefined) return sr[key];
+        return '=IF($C' + r + '="","",$C' + r + ")";
+      });
+      add([spec[1], spec[2], baseVal].concat(scVals));
+    });
+
+    add([]);
+    add(["ONE-TIME OPENING COSTS (EDITABLE)"]);
+    add(["Item", "Category", "Base Amount"].concat(scenarios.map(function (s) { return safeCsvText(s.name); })));
+    if (otItems.length) {
+      otItems.forEach(function (item, idx) {
+        var r = otStart + idx;
+        add([safeCsvText(item.name), safeCsvText(item.category), item.amount].concat(scenarios.map(function (s, si) {
+          return hasOv(s, "one_time", item.name) ? s.analysis.one_time.items[idx].amount : "=ROUND($C" + r + "*" + colLetter(4 + si) + "$32,2)";
+        })));
+      });
+    } else {
+      add(["(none entered)", "", 0].concat(scenarios.map(function (s, si) { return "=ROUND($C" + otStart + "*" + colLetter(4 + si) + "$32,2)"; })));
+    }
+    add(["One-Time Subtotal", ""].concat(allCols.map(function (c) { return "=ROUND(SUM(" + c + otStart + ":" + c + otEnd + "),2)"; })));
+
+    add([]);
+    add(["MONTHLY RECURRING COSTS (EDITABLE)"]);
+    add(["Item", "Category", "Base Amount"].concat(scenarios.map(function (s) { return safeCsvText(s.name); })));
+    if (moItems.length) {
+      moItems.forEach(function (item, idx) {
+        var r = moStart + idx;
+        add([safeCsvText(item.name), safeCsvText(item.category), item.amount].concat(scenarios.map(function (s, si) {
+          return hasOv(s, "monthly", item.name) ? s.analysis.monthly.items[idx].amount : "=ROUND($C" + r + "*" + colLetter(4 + si) + "$33,2)";
+        })));
+      });
+    } else {
+      add(["(none entered)", "", 0].concat(scenarios.map(function (s, si) { return "=ROUND($C" + moStart + "*" + colLetter(4 + si) + "$33,2)"; })));
+    }
+    add(["Monthly Fixed Burn", ""].concat(allCols.map(function (c) { return "=ROUND(SUM(" + c + moStart + ":" + c + moEnd + "),2)"; })));
+
+    return rows.map(function (row) { return row.map(csvCell).join(","); }).join("\n") + "\n";
+  }
+
   var Calc = {
     LABEL: LABEL,
     DEFAULT_SCENARIOS: DEFAULT_SCENARIOS,
@@ -711,7 +1473,9 @@
     formatNumber: formatNumber,
     formatMoney: formatMoney,
     formatQuantity: formatQuantity,
-    runwayText: runwayText
+    runwayText: runwayText,
+    buildXlsx: buildXlsx,
+    renderSheetsCsv: renderSheetsCsv
   };
 
   if (typeof module !== "undefined" && module.exports) module.exports = Calc;
@@ -774,10 +1538,46 @@
         one_time_costs: [], monthly_costs: []
       });
     });
+    function currentReport() {
+      var res = C.check(state.data);
+      if (res.errors.length) { update(); return null; }
+      return {
+        label: res.model.label || "",
+        analysis: C.analyze(res.model),
+        comparison: C.compare(res.model),
+        warnings: res.warnings
+      };
+    }
+    function fileSlug(name) {
+      return String(name || "startup-costs").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "startup-costs";
+    }
+    function triggerDownload(blob, filename) {
+      var url = URL.createObjectURL(blob);
+      var a = el("a", { href: url, download: filename });
+      document.body.appendChild(a); a.click(); a.remove();
+      if (typeof URL.revokeObjectURL === "function") setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    }
+    $("export-xlsx").addEventListener("click", function () {
+      var rep = currentReport();
+      if (!rep) return;
+      var bytes = C.buildXlsx(rep);
+      triggerDownload(
+        new Blob([bytes], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }),
+        fileSlug(rep.analysis.name) + "-model.xlsx"
+      );
+    });
+    $("export-sheets-csv").addEventListener("click", function () {
+      var rep = currentReport();
+      if (!rep) return;
+      var csvText = C.renderSheetsCsv(rep);
+      triggerDownload(
+        new Blob([csvText], { type: "text/csv;charset=utf-8" }),
+        fileSlug(rep.analysis.name) + "-formulas.csv"
+      );
+    });
     $("export-json").addEventListener("click", function () {
       var blob = new Blob([JSON.stringify(state.data, null, 2) + "\n"], { type: "application/json" });
-      var a = el("a", { href: URL.createObjectURL(blob), download: "startup-costs.json" });
-      document.body.appendChild(a); a.click(); a.remove();
+      triggerDownload(blob, "startup-costs.json");
     });
     $("import-json").addEventListener("change", function (ev) {
       var file = ev.target.files[0];

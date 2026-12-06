@@ -5,6 +5,10 @@ for small business ideas: what it costs to open, what it costs to stay open,
 how long your cash lasts, and how many sales it takes to break even.
 
 - **Python CLI** (standard library only) is the source of truth.
+- **Live spreadsheet export** (`--format xlsx` and `--format sheets-csv`, plus
+  one-click buttons in the browser demo) writes a real multi-sheet Excel /
+  Google Sheets / Apple Numbers workbook with working formulas (`=SUM`, `=IF`,
+  `=IFERROR`, `=ROUND`, `=ROUNDUP`) and zero external dependencies.
 - **Static demo** in [`docs/`](docs/index.html) (vanilla JS, no build step, no
   dependencies) runs the same calculations in the browser and deploys as-is
   to GitHub Pages.
@@ -41,16 +45,45 @@ PYTHONPATH=src python3 -m startup_costs validate my-idea.json
 # full report (text by default)
 PYTHONPATH=src python3 -m startup_costs report examples/coffee_cart.json
 
-# other formats: json, html (self-contained, printable), csv (scenario comparison)
+# other formats: json, html (self-contained, printable), csv (scenario summary)
 PYTHONPATH=src python3 -m startup_costs report examples/lawn_care.json --format html -o lawn.html
 PYTHONPATH=src python3 -m startup_costs report examples/lawn_care.json -f csv -o lawn.csv
+
+# live-formula spreadsheet workbook (.xlsx for Excel, Google Sheets, Apple Numbers)
+PYTHONPATH=src python3 -m startup_costs report examples/coffee_cart.json --format xlsx --out coffee-model.xlsx
+
+# single-sheet formula CSV (imports into Google Sheets or Excel with live formulas)
+PYTHONPATH=src python3 -m startup_costs report examples/coffee_cart.json --format sheets-csv --out coffee-formulas.csv
 ```
 
 If you prefer an installed command, run `pip install -e .` and use
 `startup-costs report ...` instead.
 
 Exit codes: `0` success, `1` invalid input (every error is listed, nothing is
-silently dropped), `2` wrong command usage.
+silently dropped), `2` wrong command usage (including `--format xlsx` without `--out`).
+
+### Live spreadsheet export (.xlsx and formula CSV)
+
+Instead of leaving numbers static on a web page or terminal, founders can export
+a live-formula workbook directly from the CLI (`--format xlsx --out model.xlsx`)
+or the browser demo (**Download Live Spreadsheet (.xlsx)** and **Export Formulas (.csv)**).
+
+The `.xlsx` workbook is built in pure Python (or vanilla JS in the browser) with
+zero external dependencies and contains two tabs:
+
+- **`Summary`**: Side-by-side comparison of every scenario (lean, standard,
+  premium) using real Excel/Sheets formulas (`=SUM`, `=IF`, `=IFERROR`,
+  `=ROUND`, `=ROUNDUP`, `=MIN`) for Opening Cost, Contingency Buffer, Total
+  Opening Cost, Cash After Opening, Opening Shortfall, Monthly Fixed Burn,
+  Gross Margin per Unit and %, Break-Even Units/Month, Break-Even Monthly
+  Revenue, Expected Monthly Net Profit, Cash Runway (no sales and with expected
+  sales), and Payback Months. Every formula also carries its exact cached value
+  so the workbook displays immediately on open and recalculates live when edited.
+- **`Inputs`**: Editable blue input cells for Starting Cash, Contingency %,
+  scenario scaling factors, Price per Unit, Variable Cost per Unit, Expected
+  Monthly Sales, optional Fixed-Cost Override, and itemized One-Time and Monthly
+  Recurring costs per scenario. Edit any assumption or line item in Excel,
+  Google Sheets, or Apple Numbers and every metric on `Summary` updates live.
 
 ### The demo
 
@@ -63,7 +96,8 @@ GitHub Pages (Settings → Pages → branch, folder `/docs`). You can:
 - switch between the *as entered*, lean, standard and premium scenarios,
 - read the runway and break-even panels (each with a chart),
 - compare all scenarios side by side, with a stated winner per metric,
-- download your figures as JSON and feed them to the CLI.
+- download a live-formula Excel / Google Sheets workbook (`.xlsx`), a formula
+  CSV, or JSON to feed into the CLI.
 
 Errors in the demo are the same messages, word for word, as the CLI's.
 
@@ -204,15 +238,17 @@ reported as skipped. See [`TESTS.txt`](TESTS.txt) for the latest verified count.
 
 What is covered: calculations (with hand-checked numbers), edge cases (zero
 and negative burn, price at or below variable cost, cash shortfall, 0% and
-100% contingency, scenario overrides, ties), validation errors, all four
-report formats, the CLI end to end on every sample and fixture, JS/CLI parity
-on every sample and fixture (numbers, messages and errors), the demo UI booting
-and reacting to edits under a fake DOM, and the synthetic labels.
+100% contingency, scenario overrides, ties), validation errors, all six
+report formats (text, JSON, HTML, CSV, live-formula CSV, and OOXML `.xlsx`
+including formula evaluation and live-edit recalculation parity), the CLI end
+to end on every sample and fixture, JS/CLI parity on every sample and fixture
+(numbers, messages, errors, `.xlsx`, and formula CSV), the demo UI booting and
+reacting to edits under a fake DOM, and the synthetic labels.
 
 ## Layout
 
 ```
-src/startup_costs/   model.py (validation), calculations.py, scenarios.py, reports.py, cli.py
+src/startup_costs/   model.py (validation), calculations.py, scenarios.py, reports.py, xlsx.py, cli.py
 tests/               unittest suites, fixtures/, js/ (Node parity runner + UI smoke test)
 examples/            three synthetic sample businesses
 docs/                index.html, app.js, style.css, samples.js (the demo), concepts.md

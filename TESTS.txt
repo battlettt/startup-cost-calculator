@@ -1,12 +1,12 @@
-Verified test run: 2026-10-30
+Verified test run: 2026-12-06
 Command (from the repository root):
 
     python3 -m unittest discover -s tests -t . -v
 
-Environment: Python 3.12.3 (stdlib only), Node v24.22.1 (used only by the
+Environment: Python 3.12.4 (stdlib only), Node v26.8.1 (used only by the
 parity and demo smoke tests; without node those tests are reported as skipped).
 
-Result: Ran 139 tests, OK (0 failures, 0 errors, 0 skipped)
+Result: Ran 157 tests, OK (0 failures, 0 errors, 0 skipped)
 
 Per suite:
   tests/test_calculations.py   37  totals, contingency 0/10/12.5/100%, runway (finite,
@@ -14,6 +14,11 @@ Per suite:
                                    variable cost, float noise, zero fixed), rounding/format
   tests/test_validation.py     32  every error type with exact item-numbered messages,
                                    warnings for empty lists, NaN/Infinity, no silent drops
+  tests/test_xlsx.py           18  pure-Python OOXML .xlsx structure & XML validity,
+                                   live <f> formulas + cached <v> parity across all 3
+                                   samples and all 20 valid edge-case fixtures, live-edit
+                                   recalculation parity, sheets-csv formulas, CLI flags,
+                                   and browser JS .xlsx/sheets-csv parity
   tests/test_scenarios.py      15  factors, overrides (not scaled), revenue merge, winners,
                                    ties, shortfall/undefined ranking
   tests/test_reports.py        14  text, JSON, HTML (self-contained, printable, escaped,
@@ -31,7 +36,7 @@ Per suite:
   tests/test_docs.py            5  concepts topics, README worked example, chapter SVG
                                    well-formed and the crossing dot lies on both lines
                               ---
-                              139
+                              157
 
 Mutation check (done by hand while building): swapping the JS rounding to
 Math.round, or changing one word of a JS message, makes test_parity fail.

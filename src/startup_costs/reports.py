@@ -396,9 +396,15 @@ def render_html(report):
     return "\n".join(p) + "\n"
 
 
+from .xlsx import render_sheets_csv, render_xlsx  # noqa: E402
+
+BINARY_FORMATS = frozenset({"xlsx"})
+
 RENDERERS = {
     "text": render_text,
     "json": render_json,
     "html": render_html,
     "csv": render_csv,
+    "sheets-csv": render_sheets_csv,
+    "xlsx": render_xlsx,
 }

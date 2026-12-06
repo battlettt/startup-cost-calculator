@@ -25,11 +25,13 @@
     <select id="sample-select"></select>
     <button type="button" id="load-sample">Load sample</button>
     <button type="button" id="start-blank" class="secondary">Start blank</button>
+    <button type="button" id="export-xlsx">Download Live Spreadsheet (.xlsx)</button>
+    <button type="button" id="export-sheets-csv" class="secondary">Export Formulas (.csv)</button>
     <button type="button" id="export-json" class="secondary">Download as JSON</button>
     <label class="file secondary">Open JSON file<input type="file" id="import-json" accept="application/json,.json"></label>
   </div>
   <p class="sample-label" id="sample-label" aria-live="polite"></p>
-  <p class="hint">Downloaded files work with the command-line tool: <code>python -m startup_costs report file.json</code>.</p>
+  <p class="hint">Download a live-formula workbook for Excel or Google Sheets (<code>.xlsx</code>), a formula CSV, or JSON for the CLI (<code>python -m startup_costs report file.json --format xlsx -o model.xlsx</code>).</p>
 </section>
 
 <section class="panel" aria-labelledby="basics-heading">
